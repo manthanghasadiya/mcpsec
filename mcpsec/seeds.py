@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -82,6 +82,8 @@ class SeedConfig(BaseModel):
     defaults: dict[str, Any] = Field(default_factory=dict)
     tools: dict[str, ToolSeedConfig] = Field(default_factory=dict)
     setup: list[SetupStep] = Field(default_factory=list)
+    exclude: list[str] = Field(default_factory=list)
+    setup_scope: Literal["scan", "per_tool"] = "scan"
 
 
 def _format_validation_error(exc: ValidationError) -> str:
@@ -181,6 +183,10 @@ class SeedStore:
         if tool_cfg is None:
             return []
         return list(tool_cfg.args.keys())
+
+    def is_excluded(self, tool_name: str) -> bool:
+        """Return True when the seed file excludes this tool from probing and scanning."""
+        return tool_name in self.config.exclude
 
 
 def load_seeds(path: str | Path) -> SeedStore:
@@ -306,3 +312,45 @@ async def run_setup(client: Any, store: SeedStore) -> list[str]:
                     console.print(f"  [warning]Warning: {msg}[/warning]")
 
     return warnings
+
+
+class StatefulClient:
+    """Client wrapper that re-runs setup when the scanner transitions to a different tool."""
+
+    def __init__(self, client: Any, seeds: SeedStore) -> None:
+        self._client = client
+        self._seeds = seeds
+        self._last_tool: str | None = None
+        self._in_setup: bool = False
+        self._stale_captured: dict[str, list[Any]] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    async def call_tool(
+        self, tool_name: str, arguments: dict[str, Any], timeout: float = 30.0
+    ) -> Any:
+        if (
+            not self._in_setup
+            and self._seeds.config.setup
+            and self._last_tool is not None
+            and tool_name != self._last_tool
+        ):
+            for key, prev_val in self._seeds.captured.items():
+                prior = self._stale_captured.setdefault(key, [])
+                if prev_val not in prior:
+                    prior.append(prev_val)
+            self._in_setup = True
+            try:
+                await run_setup(self._client, self._seeds)
+            finally:
+                self._in_setup = False
+
+        call_args = dict(arguments)
+        if not self._in_setup:
+            for key, fresh_val in self._seeds.captured.items():
+                if key in call_args and call_args[key] in self._stale_captured.get(key, ()):
+                    call_args[key] = fresh_val
+            self._last_tool = tool_name
+
+        return await self._client.call_tool(tool_name, call_args, timeout=timeout)

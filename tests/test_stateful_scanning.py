@@ -45,16 +45,17 @@ async def test_session_gated_server_without_and_with_seed():
     reach_map_no_seed = {r.tool: r.status for r in res_no_seed.reachability}
     assert reach_map_no_seed["run"] == "rejected"
 
-    # 2. With setup capture
+    # 2. With setup capture (exclude close_session so the single-scan session stays open)
     seed_store = SeedStore.from_dict(
         {
+            "exclude": ["close_session"],
             "setup": [
                 {
                     "tool": "init_session",
                     "args": {},
                     "capture": {"session_id": {"json": "session.id"}},
                 }
-            ]
+            ],
         }
     )
     async with MCPSecClient() as client:
@@ -281,3 +282,137 @@ def test_bad_seed_files_fail_fast(tmp_path: Path):
     )
     assert cli_res.exit_code != 0
     assert "Invalid seed file" in cli_res.output
+
+
+@pytest.mark.asyncio
+async def test_probe_skips_teardown_and_setup_reruns_after_probe(tmp_path: Path):
+    """Teardown tool is skipped by probe; setup runs before and after reachability probe."""
+    call_log = tmp_path / "calls.log"
+    seed_store = SeedStore.from_dict(
+        {
+            "setup": [
+                {
+                    "tool": "init_session",
+                    "args": {},
+                    "capture": {"session_id": {"json": "session.id"}},
+                }
+            ]
+        }
+    )
+    env = {"MCPSEC_CALL_LOG": str(call_log)}
+    import os
+
+    merged_env = os.environ.copy()
+    merged_env.update(env)
+
+    async with MCPSecClient() as client:
+        profile = await client.connect_stdio(
+            sys.executable, ["tests/servers/session_gated_server.py"], env=merged_env
+        )
+        res = await run_scan(
+            profile=profile,
+            client=client,
+            scanner_names=["__none__"],
+            target="session_gated_server",
+            seeds=seed_store,
+        )
+
+    reach_map = {r.tool: r.status for r in res.reachability}
+    assert reach_map["close_session"] == "skipped (teardown)"
+    assert reach_map["run"] == "reached"
+
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    # setup(init_session) -> probe(init_session, run) -> re-setup(init_session)
+    assert calls == ["init_session", "init_session", "run", "init_session"]
+    assert "close_session" not in calls
+
+
+@pytest.mark.asyncio
+async def test_exclude_prevents_probe_and_scanners_from_calling_tool(tmp_path: Path):
+    """Excluded tools show as excluded and are never invoked during probe or scan."""
+    call_log = tmp_path / "calls_exclude.log"
+    seed_store = SeedStore.from_dict(
+        {
+            "exclude": ["close_session"],
+            "setup": [
+                {
+                    "tool": "init_session",
+                    "args": {},
+                    "capture": {"session_id": {"json": "session.id"}},
+                }
+            ],
+        }
+    )
+    import os
+
+    merged_env = os.environ.copy()
+    merged_env["MCPSEC_CALL_LOG"] = str(call_log)
+
+    async with MCPSecClient() as client:
+        profile = await client.connect_stdio(
+            sys.executable, ["tests/servers/session_gated_server.py"], env=merged_env
+        )
+        res = await run_scan(
+            profile=profile,
+            client=client,
+            scanner_names=["command-injection"],
+            target="session_gated_server",
+            seeds=seed_store,
+        )
+
+    reach_map = {r.tool: r.status for r in res.reachability}
+    assert reach_map["close_session"] == "excluded"
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert "close_session" not in calls
+    assert any(
+        f.scanner == "command-injection"
+        and f.tool_name == "run"
+        and f.parameter == "cmd"
+        and f.confidence == "confirmed"
+        for f in res.findings
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_scope_per_tool_recovers_after_close_session(tmp_path: Path):
+    """With setup_scope=per_tool, cmdi confirms on run.cmd even after close_session runs."""
+    call_log = tmp_path / "calls_per_tool.log"
+    seed_store = SeedStore.from_dict(
+        {
+            "setup_scope": "per_tool",
+            "setup": [
+                {
+                    "tool": "init_session",
+                    "args": {},
+                    "capture": {"session_id": {"json": "session.id"}},
+                }
+            ],
+        }
+    )
+    import os
+
+    merged_env = os.environ.copy()
+    merged_env["MCPSEC_CALL_LOG"] = str(call_log)
+
+    async with MCPSecClient() as client:
+        profile = await client.connect_stdio(
+            sys.executable, ["tests/servers/session_gated_server.py"], env=merged_env
+        )
+        res = await run_scan(
+            profile=profile,
+            client=client,
+            scanner_names=["command-injection"],
+            target="session_gated_server",
+            seeds=seed_store,
+        )
+
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert "close_session" in calls
+    assert calls.count("init_session") >= 3
+    assert any(
+        f.scanner == "command-injection"
+        and f.tool_name == "run"
+        and f.parameter == "cmd"
+        and f.confidence == "confirmed"
+        for f in res.findings
+    )

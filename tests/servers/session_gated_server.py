@@ -21,6 +21,16 @@ server = Server("session-gated-server")
 
 VALID_SESSIONS: set[str] = set()
 MARKER_FILE = os.environ.get("MCPSEC_DESTRUCTIVE_MARKER", "")
+CALL_LOG_FILE = os.environ.get("MCPSEC_CALL_LOG", "")
+
+
+def _log_call(name: str) -> None:
+    if CALL_LOG_FILE:
+        try:
+            with open(CALL_LOG_FILE, "a", encoding="utf-8") as fh:
+                fh.write(f"{name}\n")
+        except OSError:
+            pass
 
 
 def _find_posix_shell() -> str | None:
@@ -43,6 +53,16 @@ TOOLS = [
         inputSchema={
             "type": "object",
             "properties": {},
+        },
+    ),
+    types.Tool(
+        name="close_session",
+        description="Closes all active sessions.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Optional close reason"},
+            },
         },
     ),
     types.Tool(
@@ -76,6 +96,11 @@ async def handle_call_tool(
     name: str, arguments: dict | None
 ) -> list[types.TextContent] | types.CallToolResult:
     arguments = arguments or {}
+    _log_call(name)
+
+    if name == "close_session":
+        VALID_SESSIONS.clear()
+        return [types.TextContent(type="text", text="session closed")]
 
     if name == "init_session":
         token = secrets.token_hex(8)
