@@ -81,11 +81,18 @@ setup:                    # run once, in order, after connect and before any sca
     args: { path: /tmp/mcpsec-repo }
     capture:
       handle: { regex: "handle=([A-Za-z0-9_-]+)" }   # first group
+
+exclude: [close_session, reset_all]   # never call these tools, in the probe or in any scanner
+setup_scope: scan                     # "scan" (default, run setup once) or "per_tool"
 ```
 
 Notes:
 - Captured values can be referenced in later setup args as `"${session_id}"` and are automatically supplied to matching tool parameters.
 - Setup calls execute against the live target server and can create persistent state. Automatic teardown is not included in v1.
+- When `setup` is defined, it runs before the reachability probe and once more after the probe so state is clean before scanners execute.
+- `exclude` removes listed tools from both the reachability probe (shown as `excluded`) and all scanners.
+- `setup_scope: per_tool` re-runs setup before a scanner transitions to a different tool, refreshing stale captured argument values without overwriting the active probe payload.
+- Teardown-named tools (for example `close_session`, `reset_all`, `logout`, `shutdown`) are shown as `skipped (teardown)` in the reachability probe unless explicitly seeded under `tools:`.
 - A failing setup step prints a warning and the scan continues.
 - `--seed-file` has no `-S` short alias because `-S` is reserved for `--scanners`.
 
