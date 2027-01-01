@@ -418,7 +418,8 @@ def _is_jsonrpc_safe(response_text: str, raw_result: Any) -> bool:
                     try:
                         parsed = json.loads(text)
                         if isinstance(parsed, dict):
-                            error_code = parsed.get("error", {}).get("code")
+                            err = parsed.get("error")
+                            error_code = err.get("code") if isinstance(err, dict) else None
                             if error_code in SAFE_JSONRPC_CODES:
                                 return True
                     except (json.JSONDecodeError, TypeError, AttributeError) as e:
@@ -427,7 +428,8 @@ def _is_jsonrpc_safe(response_text: str, raw_result: Any) -> bool:
     try:
         parsed = json.loads(response_text)
         if isinstance(parsed, dict):
-            error_code = parsed.get("error", {}).get("code")
+            err = parsed.get("error")
+            error_code = err.get("code") if isinstance(err, dict) else None
             if error_code in SAFE_JSONRPC_CODES:
                 return True
     except (json.JSONDecodeError, TypeError) as e:
@@ -439,14 +441,13 @@ def _is_jsonrpc_safe(response_text: str, raw_result: Any) -> bool:
         for match in re.finditer(r'\{[^{}]*"error"[^{}]*\}', response_text):
             try:
                 obj = json.loads(match.group())
-                code = (
-                    obj.get("error", {}).get("code")
-                    if isinstance(obj.get("error"), dict)
-                    else obj.get("code")
-                )
+                if not isinstance(obj, dict):
+                    continue
+                err = obj.get("error")
+                code = err.get("code") if isinstance(err, dict) else obj.get("code")
                 if code in SAFE_JSONRPC_CODES:
                     return True
-            except (json.JSONDecodeError, TypeError):
+            except (json.JSONDecodeError, TypeError, AttributeError):
                 continue
     except Exception as e:
         logger.debug(f"Exception caught: {e}")

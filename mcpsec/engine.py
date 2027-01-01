@@ -22,7 +22,7 @@ from mcpsec.scanners.base import (
     benign_value_for_param,
     build_dummy_args,
 )
-from mcpsec.seeds import SeedStore, run_setup
+from mcpsec.seeds import SeedStore, StatefulClient, run_setup
 from mcpsec.ui import console, get_progress, print_finding, print_section, print_summary
 
 # ── Scanner Registry ─────────────────────────────────────────────────────────
@@ -48,6 +48,18 @@ _TEXT_REJECTION_OPENING_RE = re.compile(
 _JSON_ERROR_NON_SUBSTANTIVE_KEYS = frozenset(
     {"error", "errors", "ok", "success", "status", "code"}
 )
+
+
+_TEARDOWN_TOOL_RE = re.compile(
+    r"(?:^|[_\-\s])(close|quit|exit|shutdown|disconnect|logout|logoff|"
+    r"reset|teardown|destroy|kill|stop|terminate|unload|detach)(?:$|[_\-\s])",
+    re.IGNORECASE,
+)
+
+
+def _is_teardown_tool(name: str) -> bool:
+    """Return True when a tool name indicates session or server teardown."""
+    return bool(_TEARDOWN_TOOL_RE.search(name))
 
 
 def _looks_like_text_rejection(text: str, raw_result: Any = None) -> bool:
@@ -79,14 +91,8 @@ def _looks_like_text_rejection(text: str, raw_result: Any = None) -> bool:
     # 3. Shared classifier SAFE verdict (for example schema validation rejection text).
     from mcpsec.scanners.response_classifier import Verdict, classify_response
 
-    try:
-        if classify_response(stripped, raw_result) == Verdict.SAFE:
-            return True
-    except AttributeError:
-        # response_classifier._is_jsonrpc_safe can raise AttributeError on JSON
-        # objects like {"error": null} or {"error": "string"}. Leave those to
-        # the structural JSON and opening-pattern checks above.
-        return False
+    if classify_response(stripped, raw_result) == Verdict.SAFE:
+        return True
 
     return False
 
@@ -118,6 +124,16 @@ async def probe_reachability(
     entries: list[ReachabilityEntry] = []
 
     for tool in profile.tools:
+        if seed_store.is_excluded(tool.name):
+            entries.append(
+                ReachabilityEntry(
+                    tool=tool.name,
+                    status="excluded",
+                    message="excluded by seed file",
+                )
+            )
+            continue
+
         annotations = tool.annotations or {}
         if bool(annotations.get("destructiveHint", False)) and not (
             seed_store.has_explicit_tool_seed(tool.name)
@@ -127,6 +143,19 @@ async def probe_reachability(
                     tool=tool.name,
                     status="skipped (destructive)",
                     message="destructiveHint is true; add a tool seed to probe",
+                )
+            )
+            continue
+
+        if _is_teardown_tool(tool.name) and not seed_store.has_explicit_tool_seed(tool.name):
+            entries.append(
+                ReachabilityEntry(
+                    tool=tool.name,
+                    status="skipped (teardown)",
+                    message=(
+                        "teardown tool skipped to preserve session state; "
+                        "add a tool seed to probe"
+                    ),
                 )
             )
             continue
@@ -230,6 +259,13 @@ async def run_scan(
     if client is not None and seed_store.config.setup and not seed_store.setup_completed:
         await run_setup(client, seed_store)
 
+    if seed_store.config.exclude:
+        scan_profile = profile.model_copy(
+            update={"tools": [t for t in profile.tools if not seed_store.is_excluded(t.name)]}
+        )
+    else:
+        scan_profile = profile
+
     scanners = get_scanners(scanner_names)
     for scanner in scanners:
         if hasattr(scanner, "oob_host"):
@@ -248,6 +284,16 @@ async def run_scan(
     if client is not None and check_reachability and profile.tools:
         result.reachability = await probe_reachability(profile, client, seed_store)
         _print_reachability_table(result.reachability)
+        if seed_store.config.setup:
+            await run_setup(client, seed_store)
+
+    scanner_client: Any = client
+    if (
+        client is not None
+        and seed_store.config.setup_scope == "per_tool"
+        and seed_store.config.setup
+    ):
+        scanner_client = StatefulClient(client, seed_store)
 
     print_section("Running Scanners", "⚡")
 
@@ -258,7 +304,7 @@ async def run_scan(
             progress.update(task, description=f"[cyan]{scanner.name}[/cyan]")
 
             try:
-                findings = await scanner.scan(profile, client)
+                findings = await scanner.scan(scan_profile, scanner_client)
                 result.findings.extend(findings)
                 result.scanners_run.append(scanner.name)
             except Exception as e:
@@ -274,8 +320,8 @@ async def run_scan(
             from mcpsec.scanners.description_injection import scan_descriptions
 
             # These are instant, so we just run them
-            result.findings.extend(scan_descriptions(profile.tools))
-            result.findings.extend(scan_annotations(profile.tools))
+            result.findings.extend(scan_descriptions(scan_profile.tools))
+            result.findings.extend(scan_annotations(scan_profile.tools))
 
             result.scanners_run.append("description-injection")
             result.scanners_run.append("annotation-integrity")

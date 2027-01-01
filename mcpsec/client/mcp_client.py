@@ -17,6 +17,7 @@ from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from pydantic import ValidationError
 
 try:
     from mcp.client.streamable_http import streamable_http_client
@@ -54,6 +55,21 @@ class RPCErrorResult:
                 {"error": {"code": self.code, "message": self.message, "data": self.data}},
                 default=str,
             )
+            self.content = [SimpleNamespace(type="text", text=payload)]
+
+
+@dataclass
+class MalformedToolResult:
+    """A non-standard tools/call reply recovered from a CallToolResult ValidationError."""
+
+    raw: dict[str, Any]
+    isError: bool = False
+    content: list[Any] = field(default_factory=list)
+    is_malformed: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.content:
+            payload = json.dumps(self.raw, default=str)
             self.content = [SimpleNamespace(type="text", text=payload)]
 
 
@@ -184,6 +200,30 @@ class MCPSecClient:
             if code == -32000 and str(message).strip().lower() == "connection closed":
                 raise
             return RPCErrorResult(code=code, message=message, data=data)
+        except ValidationError as e:
+            if e.title != "CallToolResult":
+                raise
+            raw_dict = None
+            for err in e.errors():
+                candidate = err.get("input")
+                if isinstance(candidate, dict):
+                    raw_dict = candidate
+                    break
+            if raw_dict is None:
+                raise
+            raw_err = raw_dict.get("error")
+            if isinstance(raw_err, dict) and ("code" in raw_err or "message" in raw_err):
+                raw_code = raw_err.get("code", -32603)
+                try:
+                    code = int(raw_code)
+                except (TypeError, ValueError):
+                    code = -32603
+                message = str(raw_err.get("message", ""))
+                data = raw_err.get("data")
+                return RPCErrorResult(code=code, message=message, data=data)
+            if isinstance(raw_err, str):
+                return RPCErrorResult(code=-32603, message=raw_err, data=raw_dict)
+            return MalformedToolResult(raw=raw_dict)
 
     async def _enumerate(self) -> ServerProfile:
         """Enumerate all tools, resources, and prompts from the server."""
