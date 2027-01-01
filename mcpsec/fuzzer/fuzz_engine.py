@@ -59,6 +59,7 @@ class FuzzEngine:
         ai: bool = False,
         headers: dict | None = None,
         fuzz_log: str | None = None,
+        use_stdio_relay: bool = True,
     ):
         self.command = command
         self.timeout = timeout
@@ -69,6 +70,7 @@ class FuzzEngine:
         self.ai = ai
         self.headers = headers
         self.fuzz_log = fuzz_log
+        self.use_stdio_relay = use_stdio_relay
         self.results: List[FuzzResult] = []
         self.interesting: List[tuple[FuzzCase, FuzzResult]] = []
         self._discovered_tools: list[dict] = []
@@ -96,6 +98,7 @@ class FuzzEngine:
                 self.timeout,
                 debug=self.debug,
                 error_log_path=self.fuzz_log,
+                use_stdio_relay=self.use_stdio_relay,
             )
 
         if self.debug:

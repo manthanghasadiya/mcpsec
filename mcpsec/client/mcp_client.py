@@ -10,6 +10,8 @@ import os
 import shlex
 import shutil
 import sys
+import tempfile
+import time
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -76,10 +78,78 @@ class MalformedToolResult:
 class MCPSecClient:
     """Client that connects to an MCP server and enumerates its attack surface."""
 
-    def __init__(self):
+    def __init__(self, use_stdio_relay: bool = True):
         self.session: ClientSession | None = None
         self._exit_stack = AsyncExitStack()
         self._profile: ServerProfile | None = None
+        self.use_stdio_relay = use_stdio_relay
+        self._side_channel_path: str | None = None
+        self._tool_stdout_corruptions: list[tuple[str, str]] = []
+
+    def side_channel_mark(self) -> int:
+        """Return the current byte offset of the stdio side-channel log, or 0."""
+        if not self._side_channel_path:
+            return 0
+        try:
+            return os.path.getsize(self._side_channel_path)
+        except OSError:
+            return 0
+
+    def _read_side_channel_from(self, mark: int) -> str:
+        """Read and join decoded JSONL side-channel chunks written since mark."""
+        if not self._side_channel_path:
+            return ""
+        try:
+            with open(self._side_channel_path, "rb") as f:
+                f.seek(max(0, mark))
+                raw = f.read()
+        except OSError:
+            return ""
+        if not raw:
+            return ""
+        parts: list[str] = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if isinstance(rec, dict):
+                data = rec.get("data")
+                if isinstance(data, str) and data:
+                    parts.append(data)
+        if not parts:
+            return ""
+        joined = parts[0]
+        for part in parts[1:]:
+            if not joined.endswith("\n") and not part.startswith("\n"):
+                joined += "\n"
+            joined += part
+        return joined
+
+    def side_channel_since(self, mark: int, wait: float = 0.0) -> str:
+        """Return out-of-band stdout captured since mark, optionally polling up to wait seconds."""
+        if not self._side_channel_path:
+            return ""
+        out = self._read_side_channel_from(mark)
+        if out or wait <= 0.0:
+            return out
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            time.sleep(min(0.05, max(0.0, remaining)))
+            out = self._read_side_channel_from(mark)
+            if out:
+                return out
+        return out
+
+    def get_stdout_corruption(self) -> tuple[str, str] | None:
+        """Return the first (tool_name, captured_text) corruption seen during a tool call."""
+        if not self._tool_stdout_corruptions:
+            return None
+        return self._tool_stdout_corruptions[0]
 
     async def __aenter__(self):
         return self
@@ -88,7 +158,11 @@ class MCPSecClient:
         await self.close()
 
     async def connect_stdio(
-        self, command: str, args: list[str] | None = None, env: dict | None = None
+        self,
+        command: str,
+        args: list[str] | None = None,
+        env: dict | None = None,
+        use_relay: bool | None = None,
     ) -> ServerProfile:
         """Connect to an MCP server via stdio transport."""
         if not args:
@@ -114,11 +188,33 @@ class MCPSecClient:
 
         console.print(f"  [dim]Debug: Executing {command} with args {args}[/dim]")
 
-        server_params = StdioServerParameters(
-            command=command,
-            args=args,
-            env=env or os.environ.copy(),
-        )
+        relay_on = self.use_stdio_relay if use_relay is None else use_relay
+        if relay_on:
+            sc_fd = tempfile.NamedTemporaryFile(
+                prefix="mcpsec_sc_", suffix=".jsonl", delete=False
+            )
+            self._side_channel_path = sc_fd.name
+            sc_fd.close()
+            server_params = StdioServerParameters(
+                command=sys.executable,
+                args=[
+                    "-m",
+                    "mcpsec.client.stdio_relay",
+                    "--side-channel",
+                    self._side_channel_path,
+                    "--",
+                    command,
+                    *(args or []),
+                ],
+                env=env or os.environ.copy(),
+            )
+        else:
+            self._side_channel_path = None
+            server_params = StdioServerParameters(
+                command=command,
+                args=args,
+                env=env or os.environ.copy(),
+            )
 
         stdio_transport = await self._exit_stack.enter_async_context(stdio_client(server_params))
         read_stream, write_stream = stdio_transport
@@ -171,6 +267,7 @@ class MCPSecClient:
         """
         if not self.session:
             raise RuntimeError("Not connected to any MCP server")
+        sc_mark = self.side_channel_mark()
         try:
             result = await asyncio.wait_for(
                 self.session.call_tool(tool_name, arguments),
@@ -224,6 +321,11 @@ class MCPSecClient:
             if isinstance(raw_err, str):
                 return RPCErrorResult(code=-32603, message=raw_err, data=raw_dict)
             return MalformedToolResult(raw=raw_dict)
+        finally:
+            if self._side_channel_path and len(self._tool_stdout_corruptions) < 10:
+                captured = self.side_channel_since(sc_mark, wait=0.0)
+                if captured:
+                    self._tool_stdout_corruptions.append((tool_name, captured))
 
     async def _enumerate(self) -> ServerProfile:
         """Enumerate all tools, resources, and prompts from the server."""
@@ -331,5 +433,13 @@ class MCPSecClient:
 
     async def close(self):
         """Clean up connections."""
-        await self._exit_stack.aclose()
+        try:
+            await self._exit_stack.aclose()
+        finally:
+            if self._side_channel_path:
+                try:
+                    os.unlink(self._side_channel_path)
+                except OSError:
+                    pass
+                self._side_channel_path = None
 

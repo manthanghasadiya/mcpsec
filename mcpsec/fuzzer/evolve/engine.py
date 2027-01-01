@@ -53,6 +53,7 @@ class EvolveFuzzConfig:
 
     # Debug
     debug: bool = False
+    use_stdio_relay: bool = True
 
 
 @dataclass
@@ -83,6 +84,7 @@ class EvolveFuzzEngine:
         self.target_command = target_command
         self.config = config or EvolveFuzzConfig()
         self.transport = transport
+        self._side_channel_path: str | None = None
 
         # Initialize components
         self.corpus = Corpus(self.config.corpus_dir)
@@ -291,12 +293,34 @@ class EvolveFuzzEngine:
 
     async def _start_server(self) -> subprocess.Popen:
         """Start the target server."""
-        if os.name == "nt":
+        import shlex
+        import sys
+        import tempfile
+
+        parts = shlex.split(self.target_command, posix=(os.name != "nt"))
+        if self.config.use_stdio_relay and parts:
+            sc_fd = tempfile.NamedTemporaryFile(
+                prefix="mcpsec_evolve_sc_", suffix=".jsonl", delete=False
+            )
+            self._side_channel_path = sc_fd.name
+            sc_fd.close()
+            cmd: Any = [
+                sys.executable,
+                "-m",
+                "mcpsec.client.stdio_relay",
+                "--side-channel",
+                self._side_channel_path,
+                "--",
+                *parts,
+            ]
+            shell = False
+        elif os.name == "nt":
+            self._side_channel_path = None
             cmd = self.target_command
             shell = True
         else:
-            import shlex
-            cmd = shlex.split(self.target_command)
+            self._side_channel_path = None
+            cmd = parts
             shell = False
 
         process = subprocess.Popen(
@@ -323,6 +347,12 @@ class EvolveFuzzEngine:
                 except Exception as e:
                     logger.debug(f"Exception caught: {e}")
             self.process = None
+        if self._side_channel_path:
+            try:
+                os.unlink(self._side_channel_path)
+            except OSError:
+                pass
+            self._side_channel_path = None
 
     async def _fuzz_one(self):
         """Execute one fuzzing iteration."""
