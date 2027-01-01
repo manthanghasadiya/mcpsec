@@ -100,6 +100,10 @@ class CodeExecutionScanner(BaseScanner):
 
                         result = await client.call_tool(tool.name, call_args)
                         text = self._extract_text(result)
+                        from mcpsec.scanners.response_classifier import Verdict, classify_response
+
+                        if classify_response(text, result) == Verdict.SAFE:
+                            continue
 
                         if proof in text and proof not in serialized_args:
                             findings.append(
@@ -132,6 +136,10 @@ class CodeExecutionScanner(BaseScanner):
 
                             result = await client.call_tool(tool.name, call_args)
                             text = self._extract_text(result)
+                            from mcpsec.scanners.response_classifier import Verdict, classify_response
+
+                            if classify_response(text, result) == Verdict.SAFE:
+                                continue
 
                             evidence = ""
                             confidence = ""

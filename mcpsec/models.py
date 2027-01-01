@@ -180,6 +180,14 @@ def create_finding(
     )
 
 
+class ReachabilityEntry(BaseModel):
+    """Result of probing a single tool with benign arguments before scanning."""
+
+    tool: str
+    status: str
+    message: str = ""
+
+
 class ScanResult(BaseModel):
     """Complete scan result."""
 
@@ -190,6 +198,7 @@ class ScanResult(BaseModel):
     completed_at: datetime | None = None
     server_profile: ServerProfile | None = None
     findings: list[Finding] = Field(default_factory=list)
+    reachability: list[ReachabilityEntry] = Field(default_factory=list)
     scanners_run: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 

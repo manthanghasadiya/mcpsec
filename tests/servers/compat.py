@@ -33,6 +33,8 @@ def register_handlers(server, tools: list[types.Tool], call_impl) -> None:
 
         async def handle_call(ctx, params: types.CallToolRequestParams):
             result = await call_impl(params.name, params.arguments or {})
+            if isinstance(result, types.CallToolResult):
+                return result
             return types.CallToolResult(
                 content=result,
                 resultType="complete",

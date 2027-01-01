@@ -150,8 +150,16 @@ def run_scan(
     target: str,
     scanners: list[str] | None = None,
     max_params: int | None = None,
+    seeds: Any = None,
 ) -> list[Finding]:
     """Connect to a target MCP server over stdio, run scanners, and return findings."""
+    from mcpsec.seeds import SeedStore
+
+    seed_store = None
+    if isinstance(seeds, SeedStore):
+        seed_store = seeds
+    elif isinstance(seeds, dict):
+        seed_store = SeedStore.from_dict(seeds)
 
     async def _execute_scan() -> list[Finding]:
         async with MCPSecClient() as client:
@@ -166,6 +174,7 @@ def run_scan(
                 client=client,
                 scanner_names=scanners,
                 target=target,
+                seeds=seed_store,
             )
             return scan_result.findings
 

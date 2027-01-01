@@ -82,11 +82,12 @@ class IDORScanner(BaseScanner):
 
                 for test_id in test_ids:
                     try:
-                        result = await client.call_tool(tool.name, {param_name: test_id})
+                        call_args = self._get_dummy_args(tool, param_name, test_id)
+                        result = await client.call_tool(tool.name, call_args)
                         response_text = _extract_response(result)
                         is_error = getattr(result, "isError", False)
 
-                        if is_error or classify_response(response_text) == Verdict.SAFE:
+                        if is_error or classify_response(response_text, result) == Verdict.SAFE:
                             continue
 
                         # If response is substantially long and doesn't explicitly look like "not found"

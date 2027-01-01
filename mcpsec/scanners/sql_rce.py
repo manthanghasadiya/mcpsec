@@ -933,25 +933,12 @@ class SQLInjectionRCEScanner(BaseScanner):
     def _build_base_args(
         self, tool_name: str, param_name: str, default_val: Any = "test"
     ) -> dict[str, Any]:
-        """Build argument dictionary for tool with default parameter values."""
-        call_args = {param_name: default_val}
+        """Build argument dictionary for tool with resolved seed and schema defaults."""
         if hasattr(self, "current_profile") and self.current_profile:
             tool = next((t for t in self.current_profile.tools if t.name == tool_name), None)
             if tool:
-                for p_name, p_schema in tool.parameters.items():
-                    if p_name != param_name:
-                        p_type = (
-                            p_schema.get("type", "string")
-                            if isinstance(p_schema, dict)
-                            else "string"
-                        )
-                        if p_type in ("integer", "number"):
-                            call_args[p_name] = 1
-                        elif p_type == "boolean":
-                            call_args[p_name] = True
-                        else:
-                            call_args[p_name] = "test"
-        return call_args
+                return self._get_dummy_args(tool, param_name, default_val)
+        return {param_name: default_val}
 
     async def _detect_sqli(
         self, client: MCPSecClient, tool_name: str, param_name: str
@@ -998,7 +985,12 @@ class SQLInjectionRCEScanner(BaseScanner):
                 elapsed = time.monotonic() - start
                 return f"[ERROR: {str(e)}]", elapsed
 
-        base_args = self._build_base_args(tool_name, param_name, "test")
+        seed_default = "test"
+        if self.seeds is not None:
+            has_seed, seeded_val = self.seeds.resolve(tool_name, param_name)
+            if has_seed:
+                seed_default = seeded_val
+        base_args = self._build_base_args(tool_name, param_name, seed_default)
         baseline_ms = getattr(self, "_baseline_latency", 0.0) * 1000.0
 
         from mcpsec.scanners.oracles import confirm_sqli
@@ -1040,7 +1032,14 @@ class SQLInjectionRCEScanner(BaseScanner):
         )
         for name, payload, desc in self.STACKED_QUERY_PAYLOADS:
             result = await self._test_payload(client, tool_name, param_name, payload)
-            if self._is_sqli_error(result, payload=payload) or self._is_blocked(result) or not result:
+            from mcpsec.scanners.response_classifier import Verdict, classify_response
+
+            if (
+                classify_response(result) == Verdict.SAFE
+                or self._is_sqli_error(result, payload=payload)
+                or self._is_blocked(result)
+                or not result
+            ):
                 continue
             # CRITICAL FP FIX: Only confirm if response DIFFERS from baseline
             # A tool that returns the same static response for any input is NOT injectable
@@ -1109,6 +1108,11 @@ class SQLInjectionRCEScanner(BaseScanner):
         try:
             result = await asyncio.wait_for(client.call_tool(tool_name, call_args), timeout=10.0)
             response_text = self._extract_response_text(result)
+            from mcpsec.scanners.response_classifier import Verdict, classify_response
+
+            # Preserve intact JSON error frames before payload stripping breaks parsing
+            if classify_response(response_text, result) == Verdict.SAFE:
+                return response_text
             # Standard strip
             clean = response_text.replace(payload, "")
             # Handles repr() escaped variations (e.g. \xa0)

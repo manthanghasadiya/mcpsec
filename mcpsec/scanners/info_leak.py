@@ -15,6 +15,7 @@ from typing import Any
 from mcpsec.client.mcp_client import MCPSecClient
 from mcpsec.models import Finding, ServerProfile, Severity
 from mcpsec.scanners.base import BaseScanner
+from mcpsec.scanners.response_classifier import Verdict, classify_response
 
 logger = logging.getLogger(__name__)
 
@@ -69,8 +70,11 @@ class InfoLeakScanner(BaseScanner):
             if not target_params:
                 # Also try calling parameterless tools directly to look for leaks
                 try:
-                    result = await client.call_tool(tool.name, {})
+                    call_args = self._get_dummy_args(tool, "", None)
+                    result = await client.call_tool(tool.name, call_args)
                     response_text = _extract_response(result)
+                    if classify_response(response_text, result) == Verdict.SAFE:
+                        continue
                     self._check_leaks(tool.name, "none", response_text, findings)
                 except Exception as e:
                     logger.debug(f"Exception caught: {e}")
@@ -79,8 +83,11 @@ class InfoLeakScanner(BaseScanner):
             for param_name in target_params:
                 for payload in FAULT_PAYLOADS:
                     try:
-                        result = await client.call_tool(tool.name, {param_name: payload})
+                        call_args = self._get_dummy_args(tool, param_name, payload)
+                        result = await client.call_tool(tool.name, call_args)
                         response_text = _extract_response(result)
+                        if classify_response(response_text, result) == Verdict.SAFE:
+                            continue
                         self._check_leaks(tool.name, param_name, response_text, findings)
                     except Exception as e:
                         logger.debug(f"Exception caught: {e}")

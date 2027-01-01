@@ -25,7 +25,9 @@ from rich.table import Table
 from mcpsec import __version__
 from mcpsec.ai.llm_client import LLMClient, LLMError
 from mcpsec.models import Severity, TransportType, create_finding
+from mcpsec.scanners.base import build_dummy_args
 from mcpsec.scanners.response_classifier import Verdict, classify_response
+from mcpsec.seeds import SeedStore, SeedValidationError, load_seeds, run_setup
 from mcpsec.sql_scanner import SQLScanner
 from mcpsec.discovery import discover_mcp_servers, DiscoveredServer, get_server_display_name
 from mcpsec.ui import (
@@ -188,6 +190,16 @@ def scan(
         "--max-params-per-tool",
         help="Maximum candidate parameters to probe per tool (default: 25)",
     ),
+    seed_file: Optional[str] = typer.Option(
+        None,
+        "--seed-file",
+        help="Path to YAML or JSON seed file with defaults, tool args, and setup calls",
+    ),
+    no_reachability: bool = typer.Option(
+        False,
+        "--no-reachability",
+        help="Disable the pre-scan tool reachability probe and report",
+    ),
 ):
     """
     Scan an MCP server for security vulnerabilities.
@@ -196,6 +208,14 @@ def scan(
     and run security scanners against them.
     """
     scanner_names = [s.strip() for s in scanners.split(",")] if scanners else None
+
+    seed_store = SeedStore.empty()
+    if seed_file:
+        try:
+            seed_store = load_seeds(seed_file)
+        except SeedValidationError as exc:
+            console.print(f"[danger]Invalid seed file: {escape(str(exc))}[/danger]")
+            raise typer.Exit(1) from None
 
     if ai and (auto or config) and not list_servers:
         console.print("[danger]AI analysis is not available with automatic discovery.[/danger]")
@@ -220,6 +240,8 @@ def scan(
                 exploit=exploit,
                 oob_host=oob_host,
                 max_params_per_tool=max_params_per_tool,
+                seeds=seed_store,
+                check_reachability=not no_reachability,
             )
         )
     elif not stdio and not http:
@@ -243,6 +265,8 @@ def scan(
                 exploit=exploit,
                 oob_host=oob_host,
                 max_params_per_tool=max_params_per_tool,
+                seeds=seed_store,
+                check_reachability=not no_reachability,
             )
         )
 
@@ -259,6 +283,8 @@ async def _scan_async(
     exploit: bool = False,
     oob_host: str | None = None,
     max_params_per_tool: int = 25,
+    seeds: SeedStore | None = None,
+    check_reachability: bool = True,
 ):
     from mcpsec.client.mcp_client import MCPSecClient
     from mcpsec.engine import run_scan
@@ -324,9 +350,14 @@ async def _scan_async(
             console.print("  [muted]No tools or resources found. Nothing to scan.[/muted]")
             raise typer.Exit(0)
 
+        seed_store = seeds if seeds is not None else SeedStore.empty()
+
         # ── AI Payload Generation ────────────────────────────────────────────
         findings = []
         if ai:
+            if seed_store.config.setup and not seed_store.setup_completed:
+                await run_setup(client, seed_store)
+
             from mcpsec.ai.ai_payload_generator import AIPayloadGenerator
             from mcpsec.ai.ai_validator import AIValidator
 
@@ -374,7 +405,10 @@ async def _scan_async(
                                     continue
 
                                 try:
-                                    result = await client.call_tool(tool.name, {param: payload})
+                                    call_args = build_dummy_args(
+                                        tool, param, payload, seeds=seed_store
+                                    )
+                                    result = await client.call_tool(tool.name, call_args)
                                     response_text = ""
                                     if result and result.content:
                                         for block in result.content:
@@ -387,7 +421,7 @@ async def _scan_async(
                                         pass  # Reduce noise if user doesn't want it, but maybe keep for now? User asked for specific logs.
 
                                     # Shared SAFE guard: do not confirm if server blocked or rejected
-                                    if classify_response(response_text) == Verdict.SAFE:
+                                    if classify_response(response_text, result) == Verdict.SAFE:
                                         continue
 
                                     # Check if success indicator is in response (Fuzzy matching)
@@ -495,6 +529,8 @@ async def _scan_async(
             transport=transport,
             oob_host=oob_host,
             max_params_per_tool=max_params_per_tool,
+            seeds=seed_store,
+            check_reachability=check_reachability,
         )
 
         # Merge AI findings into result
@@ -550,6 +586,8 @@ async def _auto_scan_async(
     exploit: bool = False,
     oob_host: str | None = None,
     max_params_per_tool: int = 25,
+    seeds: SeedStore | None = None,
+    check_reachability: bool = True,
 ):
     """Auto-discover and scan multiple MCP servers."""
     import fnmatch
@@ -681,6 +719,8 @@ async def _auto_scan_async(
                     scanner_names=scanner_names,
                     oob_host=oob_host,
                     max_params_per_tool=max_params_per_tool,
+                    seeds=seeds,
+                    check_reachability=check_reachability,
                 )).findings
                 
                 # Convert findings to dict early so we can safely inject metadata

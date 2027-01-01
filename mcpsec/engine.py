@@ -1,15 +1,26 @@
 """
-Scan engine — orchestrates scanner execution.
+Scan engine - orchestrates scanner execution.
 """
 
 from __future__ import annotations
 
 import uuid
+from typing import Any
+
+from rich import box
+from rich.markup import escape
+from rich.table import Table
 
 from mcpsec.client.mcp_client import MCPSecClient
-from mcpsec.models import ScanResult, ServerProfile, TransportType
+from mcpsec.models import ReachabilityEntry, ScanResult, ServerProfile, TransportType
 from mcpsec.scanners import SCANNERS
-from mcpsec.scanners.base import BaseScanner
+from mcpsec.scanners.base import (
+    BaseScanner,
+    _schema_parts,
+    benign_value_for_param,
+    build_dummy_args,
+)
+from mcpsec.seeds import SeedStore, run_setup
 from mcpsec.ui import console, get_progress, print_finding, print_section, print_summary
 
 # ── Scanner Registry ─────────────────────────────────────────────────────────
@@ -26,6 +37,116 @@ def get_scanners(names: list[str] | None = None) -> list[BaseScanner]:
     return [SCANNER_MAP[n] for n in names if n in SCANNER_MAP]
 
 
+def _extract_probe_text(result: Any) -> str:
+    """Extract compact single-line text from a tool call result."""
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    content = getattr(result, "content", None)
+    if not content:
+        return ""
+    parts: list[str] = []
+    for block in content:
+        text = getattr(block, "text", None)
+        if text is not None:
+            parts.append(str(text))
+    return " ".join(parts)
+
+
+async def probe_reachability(
+    profile: ServerProfile,
+    client: MCPSecClient,
+    seeds: SeedStore | None = None,
+) -> list[ReachabilityEntry]:
+    """Probe each tool once with benign arguments and classify reachability."""
+    seed_store = seeds if seeds is not None else SeedStore.empty()
+    entries: list[ReachabilityEntry] = []
+
+    for tool in profile.tools:
+        annotations = tool.annotations or {}
+        if bool(annotations.get("destructiveHint", False)) and not (
+            seed_store.has_explicit_tool_seed(tool.name)
+        ):
+            entries.append(
+                ReachabilityEntry(
+                    tool=tool.name,
+                    status="skipped (destructive)",
+                    message="destructiveHint is true; add a tool seed to probe",
+                )
+            )
+            continue
+
+        _, props = _schema_parts(tool)
+        all_params = list((tool.parameters or {}).keys()) + [
+            p for p in props.keys() if p not in (tool.parameters or {})
+        ]
+        first_param = all_params[0] if all_params else ""
+
+        if first_param:
+            benign_val = benign_value_for_param(
+                tool, first_param, seeds=seed_store, string_default="test"
+            )
+            args = build_dummy_args(tool, first_param, benign_val, seeds=seed_store)
+        else:
+            args = build_dummy_args(tool, "", None, seeds=seed_store)
+
+        try:
+            res = await client.call_tool(tool.name, args)
+        except Exception as exc:
+            short_msg = str(exc).replace("\n", " ").strip()[:120]
+            entries.append(ReachabilityEntry(tool=tool.name, status="error", message=short_msg))
+            continue
+
+        if getattr(res, "is_rpc_error", False):
+            raw_msg = str(getattr(res, "message", "") or _extract_probe_text(res))
+            short_msg = raw_msg.replace("\n", " ").strip()[:120]
+            entries.append(ReachabilityEntry(tool=tool.name, status="rejected", message=short_msg))
+        elif getattr(res, "isError", False):
+            short_msg = _extract_probe_text(res).replace("\n", " ").strip()[:120]
+            entries.append(ReachabilityEntry(tool=tool.name, status="rejected", message=short_msg))
+        else:
+            short_msg = _extract_probe_text(res).replace("\n", " ").strip()[:120]
+            entries.append(ReachabilityEntry(tool=tool.name, status="reached", message=short_msg))
+
+    return entries
+
+
+def _print_reachability_table(entries: list[ReachabilityEntry]) -> None:
+    """Render a compact reachability table and summary line."""
+    if not entries:
+        return
+
+    print_section("Reachability", "")
+    reached = sum(1 for e in entries if e.status == "reached")
+    total = len(entries)
+
+    try:
+        table = Table(box=box.SIMPLE, show_header=True)
+        table.add_column("Tool", style="cyan")
+        table.add_column("Status")
+        table.add_column("Message", style="dim", max_width=64)
+        for entry in entries:
+            if entry.status == "reached":
+                status_str = f"[green]{entry.status}[/green]"
+            elif entry.status == "rejected":
+                status_str = f"[yellow]{entry.status}[/yellow]"
+            elif entry.status == "error":
+                status_str = f"[red]{entry.status}[/red]"
+            else:
+                status_str = f"[dim]{entry.status}[/dim]"
+            table.add_row(escape(entry.tool), status_str, escape(entry.message))
+        console.print(table)
+    except Exception:
+        for entry in entries:
+            console.print(f"  {entry.tool}  {entry.status}  {entry.message}")
+
+    console.print(
+        f"  Reachability: {reached}/{total} tools accepted benign input. "
+        "Tools marked rejected are not being exercised; add seeds for them with --seed-file."
+    )
+
+
 # ── Scan Engine ──────────────────────────────────────────────────────────────
 
 
@@ -37,8 +158,15 @@ async def run_scan(
     transport: TransportType = TransportType.STDIO,
     oob_host: str | None = None,
     max_params_per_tool: int = 25,
+    seeds: SeedStore | None = None,
+    check_reachability: bool = True,
 ) -> ScanResult:
     """Run all selected scanners against a server profile."""
+
+    seed_store = seeds if seeds is not None else SeedStore.empty()
+
+    if client is not None and seed_store.config.setup and not seed_store.setup_completed:
+        await run_setup(client, seed_store)
 
     scanners = get_scanners(scanner_names)
     for scanner in scanners:
@@ -46,6 +174,7 @@ async def run_scan(
             scanner.oob_host = oob_host
         if hasattr(scanner, "max_params_per_tool"):
             scanner.max_params_per_tool = max_params_per_tool
+        scanner.seeds = seed_store
 
     result = ScanResult(
         scan_id=str(uuid.uuid4())[:8],
@@ -53,6 +182,10 @@ async def run_scan(
         transport=transport,
         server_profile=profile,
     )
+
+    if client is not None and check_reachability and profile.tools:
+        result.reachability = await probe_reachability(profile, client, seed_store)
+        _print_reachability_table(result.reachability)
 
     print_section("Running Scanners", "⚡")
 

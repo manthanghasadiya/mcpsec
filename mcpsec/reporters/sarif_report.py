@@ -317,6 +317,7 @@ def generate_sarif_report(result: ScanResult) -> dict:
                     "target": result.target,
                     "transport": result.transport.value if result.transport else "unknown",
                     "scannersRun": result.scanners_run,
+                    "reachability": [r.model_dump(mode="json") for r in result.reachability],
                     "summary": {
                         "critical": result.critical_count,
                         "high": result.high_count,
