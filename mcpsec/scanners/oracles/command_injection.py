@@ -64,17 +64,58 @@ def build_computed_canary_payloads(a: int | str, b: int | str) -> list[str]:
     return payloads
 
 
+def build_windows_canary_payloads(a: int | str, b: int | str) -> list[str]:
+    """Build computed arithmetic canary payloads for Windows cmd.exe and PowerShell."""
+    payloads: list[str] = []
+    cmd_sub = f"set /a {a}+{b}"
+    for prefix in ("", "& ", "&& ", "| ", "|| ", "\n"):
+        p = f"{prefix}{cmd_sub}"
+        if p not in payloads:
+            payloads.append(p)
+    for ps_sub in (f"{a}+{b}", f"$({a}+{b})"):
+        for prefix in ("", "; ", "\n"):
+            p = f"{prefix}{ps_sub}"
+            if p not in payloads:
+                payloads.append(p)
+    return payloads
+
+
+def build_interpreter_escape_payloads(a: int | str, b: int | str) -> list[str]:
+    """Build arithmetic canary payloads wrapped in interpreter shell-escape prefixes."""
+    escape_templates = (
+        "!{cmd}",
+        "!!{cmd}",
+        "! {cmd}",
+        "\\! {cmd}",
+        ".shell {cmd}",
+        ".system {cmd}",
+        "shell {cmd}",
+        "system {cmd}",
+    )
+    inner_cmds = (f"echo $(( {a} + {b} ))", f"set /a {a}+{b}")
+    payloads: list[str] = []
+    for tmpl in escape_templates:
+        for cmd in inner_cmds:
+            escaped = tmpl.format(cmd=cmd)
+            for prefix in ("", "; ", "\n"):
+                p = f"{prefix}{escaped}"
+                if p not in payloads:
+                    payloads.append(p)
+    return payloads
+
+
 async def _verify_second_canary(
     call_fn: Callable[..., Any],
     tool_name: str,
     param_name: str,
     base_args: dict[str, Any],
+    payload_builder: Callable[[int | str, int | str], list[str]] = build_computed_canary_payloads,
 ) -> tuple[bool, int, int, str]:
     while True:
         a2 = secrets.randbelow(900_000_000) + 100_000_000
         b2 = secrets.randbelow(900_000_000) + 100_000_000
         proof2 = str(a2 + b2)
-        canary_payloads2 = build_computed_canary_payloads(a2, b2)
+        canary_payloads2 = payload_builder(a2, b2)
         if not any(proof2 in p for p in canary_payloads2):
             break
 
@@ -115,52 +156,64 @@ async def confirm_command_injection(
     # ═══════════════════════════════════════════════════════════════
     # METHOD 1: Arithmetic computed canary expansion
     # ═══════════════════════════════════════════════════════════════
+    canary_families: list[tuple[str, Callable[[int | str, int | str], list[str]]]] = [
+        ("posix", build_computed_canary_payloads),
+        ("windows", build_windows_canary_payloads),
+        ("interpreter-escape", build_interpreter_escape_payloads),
+    ]
+
     while True:
         a = secrets.randbelow(900_000_000) + 100_000_000
         b = secrets.randbelow(900_000_000) + 100_000_000
         proof = str(a + b)
-        canary_payloads = build_computed_canary_payloads(a, b)
-        if not any(proof in p for p in canary_payloads):
+        family_payloads = [(name, builder, builder(a, b)) for name, builder in canary_families]
+        if not any(proof in p for _, _, plist in family_payloads for p in plist):
             break
 
     proof_re = re.compile(rf"(?<!\d){re.escape(proof)}(?!\d)")
+    canary_failed_reverify = False
 
-    for payload in canary_payloads:
-        test_args = dict(base_args)
-        test_args[param_name] = payload
-
-        try:
-            resp_text, elapsed = await _invoke_call_fn(call_fn, tool_name, test_args)
-        except Exception:
-            continue
-
-        if proof_re.search(resp_text):
-            # Check baseline absence
-            baseline_has_proof = False
-            try:
-                base_resp, _ = await _invoke_call_fn(call_fn, tool_name, dict(base_args))
-                if proof_re.search(base_resp):
-                    baseline_has_proof = True
-            except Exception:
-                pass
-
-            if not baseline_has_proof:
-                verified, a2, b2, proof2 = await _verify_second_canary(
-                    call_fn, tool_name, param_name, base_args
-                )
-                if verified:
-                    return OracleResult(
-                        confirmed=True,
-                        method="canary",
-                        evidence=(
-                            f"arithmetic canary: {a} + {b} evaluated to {proof} "
-                            f"(confirmed twice: {a}+{b}={proof}, {a2}+{b2}={proof2})"
-                        ),
-                        payload=payload,
-                    )
-            # Re-verification failed: do not fall through to a false timing confirmation
-            # off the same coincidence; continue to the timing method as an independent check.
+    for family_name, builder, canary_payloads in family_payloads:
+        if canary_failed_reverify:
             break
+        for payload in canary_payloads:
+            test_args = dict(base_args)
+            test_args[param_name] = payload
+
+            try:
+                resp_text, elapsed = await _invoke_call_fn(call_fn, tool_name, test_args)
+            except Exception:
+                continue
+
+            if proof_re.search(resp_text):
+                # Check baseline absence
+                baseline_has_proof = False
+                try:
+                    base_resp, _ = await _invoke_call_fn(call_fn, tool_name, dict(base_args))
+                    if proof_re.search(base_resp):
+                        baseline_has_proof = True
+                except Exception:
+                    pass
+
+                if not baseline_has_proof:
+                    verified, a2, b2, proof2 = await _verify_second_canary(
+                        call_fn, tool_name, param_name, base_args, payload_builder=builder
+                    )
+                    if verified:
+                        return OracleResult(
+                            confirmed=True,
+                            method="canary",
+                            evidence=(
+                                f"arithmetic canary: {a} + {b} evaluated to {proof} "
+                                f"(family={family_name}, confirmed twice: "
+                                f"{a}+{b}={proof}, {a2}+{b2}={proof2})"
+                            ),
+                            payload=payload,
+                        )
+                # Re-verification failed: do not fall through to a false timing confirmation
+                # off the same coincidence; continue to the timing method as an independent check.
+                canary_failed_reverify = True
+                break
 
     # ═══════════════════════════════════════════════════════════════
     # METHOD 2: Baseline-aware differential time-based confirmation
@@ -174,10 +227,12 @@ async def confirm_command_injection(
         "$(sleep {D})",
         "& timeout {D}",
         "| sleep {D}",
+        "& ping -n {N} 127.0.0.1 >nul",
+        "| ping -n {N} 127.0.0.1 >nul",
     ]
 
     for tmpl in timing_templates:
-        p1 = tmpl.format(D=d1)
+        p1 = tmpl.format(D=d1, N=d1 + 1)
         args1 = dict(base_args)
         args1[param_name] = p1
 
@@ -189,7 +244,7 @@ async def confirm_command_injection(
         # Check if elapsed1 is delayed relative to baseline and expected d1
         if elapsed1 >= (base_sec + d1 * 0.8) and elapsed1 >= (base_sec + d1 - 1.0):
             # Verify with d2 to confirm timing scales with sleep duration (differential)
-            p2 = tmpl.format(D=d2)
+            p2 = tmpl.format(D=d2, N=d2 + 1)
             args2 = dict(base_args)
             args2[param_name] = p2
 
