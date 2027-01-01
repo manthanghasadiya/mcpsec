@@ -40,6 +40,49 @@ async def _invoke_call_fn(
     return str(res), 0.0
 
 
+_BACKTICK_CMD_RE = re.compile(r"`[^`]+`")
+_SHELL_CONSTRUCT_TOKENS = (
+    "$((",
+    "expr ",
+    "echo ",
+    "set /a",
+    "Write-Output",
+    "[int](",
+)
+
+TIMING_TEMPLATES: list[tuple[str, str]] = [
+    ("posix", "; sleep {D}"),
+    ("posix", "$(sleep {D})"),
+    ("windows", "& timeout {D}"),
+    ("posix", "| sleep {D}"),
+    ("windows", "& ping -n {N} 127.0.0.1 >nul"),
+    ("windows", "| ping -n {N} 127.0.0.1 >nul"),
+    ("interpreter-escape", "!sleep {D}"),
+    ("interpreter-escape", "!ping -n {N} 127.0.0.1 >nul"),
+    ("interpreter-escape", "!!sleep {D}"),
+    ("interpreter-escape", "!!ping -n {N} 127.0.0.1 >nul"),
+    ("interpreter-escape", "; !sleep {D}"),
+    ("interpreter-escape", "; !ping -n {N} 127.0.0.1 >nul"),
+]
+
+
+def _payload_has_shell_construct(payload: str) -> bool:
+    """Return True only when payload contains a shell-specific construct."""
+    if any(tok in payload for tok in _SHELL_CONSTRUCT_TOKENS):
+        return True
+    return bool(_BACKTICK_CMD_RE.search(payload))
+
+
+def _is_timeout_response(resp_text: str) -> bool:
+    """Return True when a response text represents a client/tool timeout."""
+    lower = (resp_text or "").lower()
+    return (
+        "[timeout]" in lower
+        or "did not respond within" in lower
+        or "timed out" in lower
+    )
+
+
 def build_computed_canary_payloads(a: int | str, b: int | str) -> list[str]:
     """Build computed arithmetic canary payloads across common separators.
 
@@ -61,7 +104,7 @@ def build_computed_canary_payloads(a: int | str, b: int | str) -> list[str]:
             p = f"{prefix}{sub}"
             if p not in payloads:
                 payloads.append(p)
-    return payloads
+    return [p for p in payloads if _payload_has_shell_construct(p)]
 
 
 def build_windows_canary_payloads(a: int | str, b: int | str) -> list[str]:
@@ -72,12 +115,13 @@ def build_windows_canary_payloads(a: int | str, b: int | str) -> list[str]:
         p = f"{prefix}{cmd_sub}"
         if p not in payloads:
             payloads.append(p)
-    for ps_sub in (f"{a}+{b}", f"$({a}+{b})"):
-        for prefix in ("", "; ", "\n"):
+    # PowerShell forms must include a shell-only cmdlet/cast and a chain separator.
+    for ps_sub in (f"Write-Output ({a}+{b})", f"[int]({a}+{b})"):
+        for prefix in ("; ", "& "):
             p = f"{prefix}{ps_sub}"
             if p not in payloads:
                 payloads.append(p)
-    return payloads
+    return [p for p in payloads if _payload_has_shell_construct(p)]
 
 
 def build_interpreter_escape_payloads(a: int | str, b: int | str) -> list[str]:
@@ -101,7 +145,7 @@ def build_interpreter_escape_payloads(a: int | str, b: int | str) -> list[str]:
                 p = f"{prefix}{escaped}"
                 if p not in payloads:
                     payloads.append(p)
-    return payloads
+    return [p for p in payloads if _payload_has_shell_construct(p)]
 
 
 async def _verify_second_canary(
@@ -222,16 +266,7 @@ async def confirm_command_injection(
     d1 = max(5, int(math.ceil(base_sec)) + 4)
     d2 = d1 + 2
 
-    timing_templates = [
-        "; sleep {D}",
-        "$(sleep {D})",
-        "& timeout {D}",
-        "| sleep {D}",
-        "& ping -n {N} 127.0.0.1 >nul",
-        "| ping -n {N} 127.0.0.1 >nul",
-    ]
-
-    for tmpl in timing_templates:
+    for family_name, tmpl in TIMING_TEMPLATES:
         p1 = tmpl.format(D=d1, N=d1 + 1)
         args1 = dict(base_args)
         args1[param_name] = p1
@@ -239,6 +274,9 @@ async def confirm_command_injection(
         try:
             resp1, elapsed1 = await _invoke_call_fn(call_fn, tool_name, args1)
         except Exception:
+            # Timeouts and transport errors are not valid timing observations.
+            continue
+        if _is_timeout_response(resp1):
             continue
 
         # Check if elapsed1 is delayed relative to baseline and expected d1
@@ -252,6 +290,8 @@ async def confirm_command_injection(
                 resp2, elapsed2 = await _invoke_call_fn(call_fn, tool_name, args2)
             except Exception:
                 continue
+            if _is_timeout_response(resp2):
+                continue
 
             # Confirm scaling: elapsed2 should be at least (d2 - d1) * 0.7 longer than elapsed1
             if elapsed2 >= (base_sec + d2 * 0.8) and (elapsed2 - elapsed1) >= ((d2 - d1) * 0.7):
@@ -259,8 +299,9 @@ async def confirm_command_injection(
                     confirmed=True,
                     method="timing",
                     evidence=(
-                        f"Baseline-aware differential delay confirmed: {elapsed1:.2f}s (sleep {d1}s) "
-                        f"and {elapsed2:.2f}s (sleep {d2}s) against baseline {base_sec:.2f}s"
+                        f"Baseline-aware differential delay confirmed ({family_name}): "
+                        f"{elapsed1:.2f}s (sleep {d1}s) and {elapsed2:.2f}s (sleep {d2}s) "
+                        f"against baseline {base_sec:.2f}s"
                     ),
                     payload=p1,
                 )
