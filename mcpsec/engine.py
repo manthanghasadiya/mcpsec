@@ -4,6 +4,7 @@ Scan engine - orchestrates scanner execution.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import uuid
@@ -14,7 +15,14 @@ from rich.markup import escape
 from rich.table import Table
 
 from mcpsec.client.mcp_client import MCPSecClient
-from mcpsec.models import ReachabilityEntry, ScanResult, ServerProfile, TransportType
+from mcpsec.models import (
+    ReachabilityEntry,
+    ScanResult,
+    ServerProfile,
+    Severity,
+    TransportType,
+    create_finding,
+)
 from mcpsec.scanners import SCANNERS
 from mcpsec.scanners.base import (
     BaseScanner,
@@ -95,6 +103,25 @@ def _looks_like_text_rejection(text: str, raw_result: Any = None) -> bool:
         return True
 
     return False
+
+
+def _escape_control_chars(text: str, max_bytes: int = 120) -> str:
+    """Truncate text to max_bytes of UTF-8 and escape control characters."""
+    raw = (text or "").encode("utf-8", errors="replace")[:max_bytes]
+    clipped = raw.decode("utf-8", errors="replace")
+    out: list[str] = []
+    for ch in clipped:
+        if ch == "\r":
+            out.append("\\r")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _extract_probe_text(result: Any) -> str:
@@ -328,6 +355,37 @@ async def run_scan(
 
         except Exception as e:
             console.print(f"  [warning]⚠ Protocol scanners failed: {e}[/warning]")
+
+    # ── Stdout protocol corruption finding (deduplicated per server) ───────
+    if client is not None:
+        get_corruption = getattr(client, "get_stdout_corruption", None)
+        if callable(get_corruption) and not inspect.iscoroutinefunction(get_corruption):
+            corruption = get_corruption()
+            if (
+                isinstance(corruption, tuple)
+                and len(corruption) == 2
+                and isinstance(corruption[0], str)
+                and isinstance(corruption[1], str)
+                and corruption[1]
+            ):
+                corrupt_tool, raw_captured = corruption
+                escaped = _escape_control_chars(raw_captured, max_bytes=120)
+                result.findings.append(
+                    create_finding(
+                        severity=Severity.MEDIUM,
+                        confidence="suspected",
+                        scanner="stdio-relay",
+                        title="Tool output corrupts the stdio JSON-RPC stream",
+                        tool_name=corrupt_tool,
+                        evidence=f"tool={corrupt_tool}; captured={escaped}",
+                        description=(
+                            "A compliant MCP client drops the corrupted frame, so the tool call "
+                            "fails or hangs. Output a tool writes to stdout, including from child "
+                            "processes, can break the client connection."
+                        ),
+                        detail=f"Tool '{corrupt_tool}' emitted out-of-band stdout: {escaped}",
+                    )
+                )
 
     # ── Deduplicate ────────────────────────────────────────────────────────
     unique_findings = {}

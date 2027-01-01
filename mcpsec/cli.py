@@ -200,6 +200,11 @@ def scan(
         "--no-reachability",
         help="Disable the pre-scan tool reachability probe and report",
     ),
+    no_stdio_relay: bool = typer.Option(
+        False,
+        "--no-stdio-relay",
+        help="Connect directly to stdio server without the framing relay",
+    ),
 ):
     """
     Scan an MCP server for security vulnerabilities.
@@ -242,6 +247,7 @@ def scan(
                 max_params_per_tool=max_params_per_tool,
                 seeds=seed_store,
                 check_reachability=not no_reachability,
+                use_stdio_relay=not no_stdio_relay,
             )
         )
     elif not stdio and not http:
@@ -267,6 +273,7 @@ def scan(
                 max_params_per_tool=max_params_per_tool,
                 seeds=seed_store,
                 check_reachability=not no_reachability,
+                use_stdio_relay=not no_stdio_relay,
             )
         )
 
@@ -285,6 +292,7 @@ async def _scan_async(
     max_params_per_tool: int = 25,
     seeds: SeedStore | None = None,
     check_reachability: bool = True,
+    use_stdio_relay: bool = True,
 ):
     from mcpsec.client.mcp_client import MCPSecClient
     from mcpsec.engine import run_scan
@@ -304,7 +312,9 @@ async def _scan_async(
 
     # ── Connect ──────────────────────────────────────────────────────────
     print_section("Connecting", "🔌")
-    async with MCPSecClient() as client:
+    async with (
+        MCPSecClient() if use_stdio_relay else MCPSecClient(use_stdio_relay=False)
+    ) as client:
         try:
             if stdio_cmd:
                 with get_progress() as p:
@@ -588,6 +598,7 @@ async def _auto_scan_async(
     max_params_per_tool: int = 25,
     seeds: SeedStore | None = None,
     check_reachability: bool = True,
+    use_stdio_relay: bool = True,
 ):
     """Auto-discover and scan multiple MCP servers."""
     import fnmatch
@@ -681,7 +692,9 @@ async def _auto_scan_async(
         server_display = get_server_display_name(server)
         console.print(f"\n[bold cyan]({i}/{len(servers)}) {server_display}[/bold cyan]")
         
-        async with MCPSecClient() as client:
+        async with (
+        MCPSecClient() if use_stdio_relay else MCPSecClient(use_stdio_relay=False)
+    ) as client:
             try:
                 if server.transport == "stdio":
                     if not server.stdio_command:
@@ -824,6 +837,11 @@ def exploit(
     ),
     ai: bool = typer.Option(False, "--ai", help="Enable AI payload recommendations"),
     header: list[str] = typer.Option([], "--header", "-H", help="HTTP headers"),
+    no_stdio_relay: bool = typer.Option(
+        False,
+        "--no-stdio-relay",
+        help="Connect directly to stdio server without the framing relay",
+    ),
 ):
     """
     🎯 Interactive MCP Exploitation Session.
@@ -860,11 +878,25 @@ def exploit(
             console.print(f"[danger]Failed to load scan results: {e}[/danger]")
             raise typer.Exit(1)
 
-    _run_async(_exploit_async(stdio, http, findings, ai, _parse_headers(header)))
+    _run_async(
+        _exploit_async(
+            stdio,
+            http,
+            findings,
+            ai,
+            _parse_headers(header),
+            use_stdio_relay=not no_stdio_relay,
+        )
+    )
 
 
 async def _exploit_async(
-    stdio_cmd: str | None, http_url: str | None, findings: list, ai: bool, headers: dict
+    stdio_cmd: str | None,
+    http_url: str | None,
+    findings: list,
+    ai: bool,
+    headers: dict,
+    use_stdio_relay: bool = True,
 ):
     from mcpsec.exploit.session import ExploitSession
     from mcpsec.models import TransportType
@@ -873,7 +905,12 @@ async def _exploit_async(
     transport = TransportType.STDIO if stdio_cmd else TransportType.HTTP
 
     session = ExploitSession(
-        target=target, transport=transport, findings=findings, use_ai=ai, headers=headers
+        target=target,
+        transport=transport,
+        findings=findings,
+        use_ai=ai,
+        headers=headers,
+        use_stdio_relay=use_stdio_relay,
     )
     await session.start()
 
@@ -934,6 +971,11 @@ def sql(
     fingerprint: bool = typer.Option(False, "--fingerprint", "-f", help="Fingerprint DB type"),
     exploit: bool = typer.Option(False, "--exploit", "-e", help="Attempt data extraction"),
     timeout: float = typer.Option(10.0, "--timeout", help="Request timeout"),
+    no_stdio_relay: bool = typer.Option(
+        False,
+        "--no-stdio-relay",
+        help="Connect directly to stdio server without the framing relay",
+    ),
 ):
     """
     💉 SQL injection scanner for MCP database servers.
@@ -951,6 +993,7 @@ def sql(
             fingerprint=fingerprint,
             exploit=exploit,
             timeout=timeout,
+            use_stdio_relay=not no_stdio_relay,
         )
     )
 
@@ -963,6 +1006,7 @@ async def _sql_async(
     fingerprint: bool,
     exploit: bool,
     timeout: float,
+    use_stdio_relay: bool = True,
 ):
     from rich.panel import Panel
 
@@ -983,7 +1027,9 @@ async def _sql_async(
         )
     )
 
-    async with MCPSecClient() as client:
+    async with (
+        MCPSecClient() if use_stdio_relay else MCPSecClient(use_stdio_relay=False)
+    ) as client:
         try:
             if stdio_cmd:
                 profile = await client.connect_stdio(stdio_cmd)
@@ -1061,6 +1107,11 @@ def chains(
     http: Optional[str] = typer.Option(None, "--http", help="MCP server HTTP URL"),
     output: str = typer.Option("table", "--output", "-o", help="Output format: table, json"),
     min_severity: str = typer.Option("MEDIUM", "--min-severity", help="Minimum severity to report"),
+    no_stdio_relay: bool = typer.Option(
+        False,
+        "--no-stdio-relay",
+        help="Connect directly to stdio server without the framing relay",
+    ),
 ):
     """
     🔗 Analyze MCP server for dangerous tool combinations (attack chains).
@@ -1071,13 +1122,21 @@ def chains(
 
     _run_async(
         _chains_async(
-            stdio_cmd=stdio, http_url=http, output_format=output, min_severity=min_severity
+            stdio_cmd=stdio,
+            http_url=http,
+            output_format=output,
+            min_severity=min_severity,
+            use_stdio_relay=not no_stdio_relay,
         )
     )
 
 
 async def _chains_async(
-    stdio_cmd: str | None, http_url: str | None, output_format: str, min_severity: str
+    stdio_cmd: str | None,
+    http_url: str | None,
+    output_format: str,
+    min_severity: str,
+    use_stdio_relay: bool = True,
 ):
     from rich.panel import Panel
 
@@ -1099,7 +1158,9 @@ async def _chains_async(
         )
     )
 
-    async with MCPSecClient() as client:
+    async with (
+        MCPSecClient() if use_stdio_relay else MCPSecClient(use_stdio_relay=False)
+    ) as client:
         try:
             if stdio_cmd:
                 profile = await client.connect_stdio(stdio_cmd)
@@ -1529,6 +1590,11 @@ def fuzz(
     fuzz_log: Optional[str] = typer.Option(
         None, "--fuzz-log", help="Path to write fuzzer stderr log"
     ),
+    no_stdio_relay: bool = typer.Option(
+        False,
+        "--no-stdio-relay",
+        help="Connect directly to stdio server without the framing relay",
+    ),
 ):
     """
     🔥 Fuzz an MCP server with malformed protocol messages.
@@ -1569,6 +1635,7 @@ def fuzz(
                 use_ai=ai,
                 verbose=debug,  # Map debug to verbose
                 fuzz_log=fuzz_log,
+                use_stdio_relay=not no_stdio_relay,
             )
         )
         return
@@ -1583,6 +1650,7 @@ def fuzz(
         ai=ai,
         headers=parsed_headers,
         fuzz_log=fuzz_log,
+        use_stdio_relay=not no_stdio_relay,
     )
     summary = engine.run(gen_list)
 
@@ -1659,6 +1727,11 @@ def evolve_fuzz(
     timeout: float = typer.Option(5.0, "--timeout", help="Per-execution timeout in seconds"),
     mcp_weight: float = typer.Option(0.8, "--mcp-weight", help="Weight for MCP-aware mutations (0.0-1.0)"),
     debug: bool = typer.Option(False, "--debug", help="Enable debug output"),
+    no_stdio_relay: bool = typer.Option(
+        False,
+        "--no-stdio-relay",
+        help="Connect directly to stdio server without the framing relay",
+    ),
 ):
     """
     Coverage-guided evolutionary fuzzer.
@@ -1701,6 +1774,7 @@ def evolve_fuzz(
         timeout=timeout,
         mcp_mutation_weight=mcp_weight,
         debug=debug,
+        use_stdio_relay=not no_stdio_relay,
     )
 
     engine = EvolveFuzzEngine(
@@ -1738,6 +1812,11 @@ def chained(
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Save results to JSON"),
     header: list[str] = typer.Option([], "--header", "-H", help="HTTP header"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Verbose output"),
+    no_stdio_relay: bool = typer.Option(
+        False,
+        "--no-stdio-relay",
+        help="Connect directly to stdio server without the framing relay",
+    ),
 ):
     """
     🔗 Execute stateful attack chains against an MCP server.
@@ -1763,6 +1842,7 @@ def chained(
             use_ai=ai,
             verbose=verbose,
             output_path=output,
+            use_stdio_relay=not no_stdio_relay,
         )
     )
 
@@ -1776,6 +1856,7 @@ async def _chained_fuzz_async(
     verbose: bool = False,
     output_path: str | None = None,
     fuzz_log: str | None = None,
+    use_stdio_relay: bool = True,
 ):
     from mcpsec.fuzzer.chain.chain_engine import ChainEngine, ChainFuzzingConfig
 
@@ -1783,6 +1864,7 @@ async def _chained_fuzz_async(
         use_ai=use_ai,
         verbose=verbose,
         fuzz_log=fuzz_log,
+        use_stdio_relay=use_stdio_relay,
     )
 
     # Map intensity to payload counts

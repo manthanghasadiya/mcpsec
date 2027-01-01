@@ -46,10 +46,13 @@ class StdioFuzzer:
         timeout: float = 5.0,
         debug: bool = False,
         error_log_path: Optional[str] = None,
+        use_stdio_relay: bool = True,
     ):
         self.command = command
         self.timeout = timeout
         self.debug = debug
+        self.use_stdio_relay = use_stdio_relay
+        self._side_channel_path: str | None = None
         self.error_log_path = (
             error_log_path
             if error_log_path is not None
@@ -92,6 +95,11 @@ class StdioFuzzer:
 
         if is_windows and len(cmd) >= 2 and cmd[0] in ('"', "'") and cmd[-1] == cmd[0]:
             cmd = cmd[1:-1]
+        if is_windows:
+            args = [
+                a[1:-1] if len(a) >= 2 and a[0] in ('"', "'") and a[-1] == a[0] else a
+                for a in args
+            ]
 
         # Resolve command path (vital for Windows batch files like npx.cmd)
         resolved = shutil.which(cmd)
@@ -107,9 +115,29 @@ class StdioFuzzer:
         self._log_opened = True
         self.error_file = open(self.error_log_path, mode)
 
+        if self.use_stdio_relay:
+            sc_fd = tempfile.NamedTemporaryFile(
+                prefix="mcpsec_fuzz_sc_", suffix=".jsonl", delete=False
+            )
+            self._side_channel_path = sc_fd.name
+            sc_fd.close()
+            spawn_cmd = [
+                sys.executable,
+                "-m",
+                "mcpsec.client.stdio_relay",
+                "--side-channel",
+                self._side_channel_path,
+                "--",
+                cmd,
+                *args,
+            ]
+        else:
+            self._side_channel_path = None
+            spawn_cmd = [cmd] + args
+
         try:
             self.process = subprocess.Popen(
-                [cmd] + args,
+                spawn_cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=self.error_file,
@@ -117,8 +145,21 @@ class StdioFuzzer:
             )
         except Exception:
             # Fallback
+            fallback_cmd = (
+                [
+                    sys.executable,
+                    "-m",
+                    "mcpsec.client.stdio_relay",
+                    "--side-channel",
+                    self._side_channel_path,
+                    "--",
+                    *parts,
+                ]
+                if self.use_stdio_relay and self._side_channel_path
+                else parts
+            )
             self.process = subprocess.Popen(
-                parts,
+                fallback_cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=self.error_file,
@@ -126,17 +167,31 @@ class StdioFuzzer:
             )
 
     def stop_server(self):
-        """Kill the server process and close logs."""
+        """Kill the server process tree, close logs, and remove side-channel file."""
         proc = self.process
         if proc:
-            proc.kill()
-            proc.wait()
+            self._force_kill()
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
             self.process = None
 
         if self.error_file and not self.error_file.closed:
             self.error_file.flush()
             self.error_file.close()
             self.error_file = None
+
+        if self._side_channel_path:
+            try:
+                os.unlink(self._side_channel_path)
+            except OSError:
+                pass
+            self._side_channel_path = None
 
     def restart_server(self):
         """Restart after crash."""

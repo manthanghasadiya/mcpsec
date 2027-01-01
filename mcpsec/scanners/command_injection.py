@@ -15,6 +15,7 @@ Tests 150+ payloads across 8 categories:
 from __future__ import annotations
 
 import getpass
+import inspect
 import logging
 import re
 import time
@@ -376,6 +377,20 @@ def _check_indicators(
     return "", ""
 
 
+def _extract_side_channel_hooks(client: Any) -> tuple[Any, Any]:
+    """Return (side_channel_since, side_channel_mark) when synchronously implemented."""
+    mark_fn = getattr(client, "side_channel_mark", None)
+    sc_fn = getattr(client, "side_channel_since", None)
+    if (
+        callable(mark_fn)
+        and callable(sc_fn)
+        and not inspect.iscoroutinefunction(mark_fn)
+        and not inspect.iscoroutinefunction(sc_fn)
+    ):
+        return sc_fn, mark_fn
+    return None, None
+
+
 class CommandInjectionScanner(BaseScanner):
     """
     Scans for command injection vulnerabilities using 150+ payloads
@@ -391,6 +406,8 @@ class CommandInjectionScanner(BaseScanner):
         findings: list[Finding] = []
         if not client:
             return findings
+
+        sc_fn, mark_fn = _extract_side_channel_hooks(client)
 
         for tool in profile.tools:
             # Select candidate parameters without excluding by name
@@ -437,6 +454,9 @@ class CommandInjectionScanner(BaseScanner):
                 if not looks_shell_relevant:
                     for payload in _ALL_PAYLOADS:
                         try:
+                            pre_mark = mark_fn() if mark_fn is not None else None
+                            if not isinstance(pre_mark, int) or isinstance(pre_mark, bool):
+                                pre_mark = None
                             start = time.monotonic()
                             call_args = self._get_dummy_args(tool, param_name, payload)
                             result = await client.call_tool(tool.name, call_args)
@@ -446,6 +466,12 @@ class CommandInjectionScanner(BaseScanner):
                             evidence, _ = _check_indicators(
                                 response_text, result, payload=payload
                             )
+                            if not evidence and sc_fn is not None and pre_mark is not None:
+                                sc_text = sc_fn(pre_mark, 0.0)
+                                if isinstance(sc_text, str) and sc_text:
+                                    evidence, _ = _check_indicators(
+                                        sc_text, None, payload=payload
+                                    )
 
                             base_sec = tool_baseline_latency_ms / 1000.0
                             if not evidence and "sleep" in payload and elapsed >= (base_sec + 2.0):
@@ -466,6 +492,8 @@ class CommandInjectionScanner(BaseScanner):
                             param_name,
                             base_args=template_args,
                             baseline_latency_ms=tool_baseline_latency_ms,
+                            side_channel=sc_fn,
+                            mark_fn=mark_fn,
                         )
                         if oracle_res.confirmed:
                             findings.append(

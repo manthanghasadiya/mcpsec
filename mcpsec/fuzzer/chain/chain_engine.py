@@ -118,6 +118,7 @@ class ChainFuzzingConfig:
     verbose: bool = False
     save_all_responses: bool = False  # Save all responses for analysis
     fuzz_log: str | None = None
+    use_stdio_relay: bool = True
 
 
 class ChainEngine:
@@ -244,6 +245,7 @@ class ChainEngine:
                 command=server_command,
                 timeout=self.config.timeout_per_step,
                 error_log_path=self.config.fuzz_log,
+                use_stdio_relay=self.config.use_stdio_relay,
             )
             self._transport.start()
             console.print(f"  Started server: [dim]{server_command}[/dim]")
