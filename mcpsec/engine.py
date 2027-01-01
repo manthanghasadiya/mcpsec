@@ -4,6 +4,8 @@ Scan engine - orchestrates scanner execution.
 
 from __future__ import annotations
 
+import json
+import re
 import uuid
 from typing import Any
 
@@ -35,6 +37,58 @@ def get_scanners(names: list[str] | None = None) -> list[BaseScanner]:
     if not names:
         return ALL_SCANNERS
     return [SCANNER_MAP[n] for n in names if n in SCANNER_MAP]
+
+
+_TEXT_REJECTION_OPENING_RE = re.compile(
+    r"^(error|err|exception|traceback|failed|failure|invalid|unknown|"
+    r"not found|no such|missing|required|unauthorized|forbidden|"
+    r"access denied|permission denied|cannot|could not|unable to)\b",
+    re.IGNORECASE,
+)
+_JSON_ERROR_NON_SUBSTANTIVE_KEYS = frozenset(
+    {"error", "errors", "ok", "success", "status", "code"}
+)
+
+
+def _looks_like_text_rejection(text: str, raw_result: Any = None) -> bool:
+    """Return True when a non-error tool reply looks like a plain-text rejection."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+
+    # 1. JSON object with a non-empty top-level error/errors key and no other substantive keys.
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            has_error_val = any(k in parsed and bool(parsed[k]) for k in ("error", "errors"))
+            if has_error_val:
+                has_substantive_other = any(
+                    k not in _JSON_ERROR_NON_SUBSTANTIVE_KEYS and bool(v)
+                    for k, v in parsed.items()
+                )
+                if not has_substantive_other:
+                    return True
+
+    # 2. Error-shaped opening in the first 120 characters.
+    if _TEXT_REJECTION_OPENING_RE.match(stripped[:120]):
+        return True
+
+    # 3. Shared classifier SAFE verdict (for example schema validation rejection text).
+    from mcpsec.scanners.response_classifier import Verdict, classify_response
+
+    try:
+        if classify_response(stripped, raw_result) == Verdict.SAFE:
+            return True
+    except AttributeError:
+        # response_classifier._is_jsonrpc_safe can raise AttributeError on JSON
+        # objects like {"error": null} or {"error": "string"}. Leave those to
+        # the structural JSON and opening-pattern checks above.
+        return False
+
+    return False
 
 
 def _extract_probe_text(result: Any) -> str:
@@ -106,8 +160,16 @@ async def probe_reachability(
             short_msg = _extract_probe_text(res).replace("\n", " ").strip()[:120]
             entries.append(ReachabilityEntry(tool=tool.name, status="rejected", message=short_msg))
         else:
-            short_msg = _extract_probe_text(res).replace("\n", " ").strip()[:120]
-            entries.append(ReachabilityEntry(tool=tool.name, status="reached", message=short_msg))
+            raw_text = _extract_probe_text(res)
+            short_msg = raw_text.replace("\n", " ").strip()[:120]
+            if _looks_like_text_rejection(raw_text, res):
+                entries.append(
+                    ReachabilityEntry(tool=tool.name, status="rejected", message=short_msg)
+                )
+            else:
+                entries.append(
+                    ReachabilityEntry(tool=tool.name, status="reached", message=short_msg)
+                )
 
     return entries
 
