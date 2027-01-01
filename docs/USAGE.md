@@ -53,6 +53,54 @@ mcpsec scan --stdio "python server.py" --output report.sarif --format sarif
 | `--server` | | `<str>` | Filter servers by name when using auto-discovery. |
 | `--oob-host` | | `<str>` | IP or hostname advertised in SSRF callback URLs (default: `127.0.0.1`). |
 | `--max-params-per-tool` | | `<int>` | Maximum parameters to probe per tool (default: `25`). |
+| `--seed-file` | | `<str>` | Path to a YAML or JSON seed file with defaults, per-tool args, and setup calls. |
+| `--no-reachability` | | flag | Disable the pre-scan tool reachability probe and table. |
+
+### Reaching the code: seed files
+
+Many MCP tools reject placeholder arguments such as `"mcpsec_test"` before reaching the underlying sink (for example, returning "session not found" or "repository does not exist"). Pass `--seed-file seeds.yaml` to provide valid sibling arguments and optional setup calls.
+
+```yaml
+# seeds.yaml
+defaults:                 # applied to ANY tool that has a param with this name
+  repo_path: /tmp/mcpsec-repo
+  owner: octo-test
+  project_id: 42
+
+tools:                    # per-tool values, override defaults
+  read_note:
+    args:
+      note_id: "n-001"
+
+setup:                    # run once, in order, after connect and before any scanner
+  - tool: create_session
+    args: { name: mcpsec }
+    capture:
+      session_id: { json: "session.id" }      # dotted path into the JSON text of the result
+  - tool: open_repo
+    args: { path: /tmp/mcpsec-repo }
+    capture:
+      handle: { regex: "handle=([A-Za-z0-9_-]+)" }   # first group
+```
+
+Notes:
+- Captured values can be referenced in later setup args as `"${session_id}"` and are automatically supplied to matching tool parameters.
+- Setup calls execute against the live target server and can create persistent state. Automatic teardown is not included in v1.
+- A failing setup step prints a warning and the scan continues.
+- `--seed-file` has no `-S` short alias because `-S` is reserved for `--scanners`.
+
+Before scanners run, `mcpsec scan` probes each tool once with benign arguments and prints a reachability summary (tools marked `destructiveHint: true` are skipped unless explicitly seeded under `tools:`):
+
+```text
+  Tool            Status                 Message
+  init_session    reached                {"session": {"id": "..."}}
+  run             rejected               Rejected: unknown session_id
+  delete_records  skipped (destructive)  destructiveHint is true; add a tool seed to probe
+
+  Reachability: 1/3 tools accepted benign input. Tools marked rejected are not being exercised; add seeds for them with --seed-file.
+```
+
+The same data is recorded under `reachability` in JSON reports and `runs[0].properties.reachability` in SARIF reports. Pass `--no-reachability` to disable the probe.
 
 ---
 

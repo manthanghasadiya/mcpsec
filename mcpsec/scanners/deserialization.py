@@ -188,6 +188,10 @@ class DeserializationScanner(BaseScanner):
 
                             result = await client.call_tool(tool.name, call_args)
                             response_text = _extract_response(result)
+                            from mcpsec.scanners.response_classifier import Verdict, classify_response
+
+                            if classify_response(response_text, result) == Verdict.SAFE:
+                                continue
 
                             # Reflection guard: ignore if response merely echoes payload
                             payload_str = str(payload)

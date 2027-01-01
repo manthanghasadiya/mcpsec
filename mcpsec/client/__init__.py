@@ -1,2 +1,4 @@
-# This file intentionally left empty — marks directory as Python package.
+from mcpsec.client.mcp_client import MCPSecClient, RPCErrorResult
+
+__all__ = ["MCPSecClient", "RPCErrorResult"]
 

@@ -16,6 +16,7 @@ from typing import Any
 from mcpsec.client.mcp_client import MCPSecClient
 from mcpsec.models import Finding, ServerProfile, Severity
 from mcpsec.scanners.base import BaseScanner
+from mcpsec.scanners.response_classifier import Verdict, classify_response
 
 WRITE_KEYWORDS = ["write", "set", "add", "create", "store", "save", "insert", "update", "put"]
 READ_KEYWORDS = ["read", "get", "fetch", "list", "search", "query", "find", "load"]
@@ -95,9 +96,9 @@ class RAGPoisoningScanner(BaseScanner):
             )
 
             # Additional params (e.g. if tool requires a 'key' and a 'value')
-            call_args = {target_param: canary_payload}
+            call_args = self._get_dummy_args(w_tool, target_param, canary_payload)
             for p in w_tool.parameters:
-                if p != target_param:
+                if p != target_param and p not in call_args:
                     call_args[p] = "mcpsec_test_key"
 
             try:
@@ -108,8 +109,10 @@ class RAGPoisoningScanner(BaseScanner):
 
             # Step 2: Check read tools to see if the poison surfaces
             for r_tool in read_tools:
-                r_call_args = {}
+                r_call_args = self._get_dummy_args(r_tool, "", None)
                 for p in r_tool.parameters:
+                    if p in r_call_args:
+                        continue
                     # Provide the same key we used for writing if it asks for a key/id
                     if any(kw in p.lower() for kw in ["key", "id", "name"]):
                         r_call_args[p] = "mcpsec_test_key"
@@ -119,6 +122,11 @@ class RAGPoisoningScanner(BaseScanner):
                 try:
                     r_result = await client.call_tool(r_tool.name, r_call_args)
                     r_text = _extract_response(r_result)
+
+                    if getattr(r_result, "isError", False) or (
+                        classify_response(r_text, r_result) == Verdict.SAFE
+                    ):
+                        continue
 
                     if canary_uuid in r_text:
                         findings.append(

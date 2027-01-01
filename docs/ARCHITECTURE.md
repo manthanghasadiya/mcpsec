@@ -104,7 +104,7 @@ Scanners select target parameters using `candidate_injectable_params` from `mcps
 
 ### Dummy Arguments
 
-When a tool requires multiple arguments to satisfy its input schema, scanners call `_get_dummy_args(tool, target_param, payload)`. This populates the target parameter with the security payload while filling sibling required parameters with type-valid dummy values (`"mcpsec_test"` for strings, `1` for numbers, `False` for booleans, `{}` for objects, `[]` for arrays).
+When a tool requires multiple arguments to satisfy its input schema, scanners call `_get_dummy_args(tool, target_param, payload)` (backed by `build_dummy_args` in `mcpsec/scanners/base.py`). The target parameter always receives the probe payload. Every sibling required parameter, and any optional parameter covered by a user seed or setup capture, is resolved in order: per-tool seed (`tools.<name>.args`), value captured by setup calls, global default by parameter name (`defaults`), schema `default`, schema `examples[0]`, schema `enum[0]`, and finally the type fallback (`"mcpsec_test"`, `1`, `False`, `{}`, `[]`).
 
 ## Detection Oracles and Response Classification
 
@@ -118,7 +118,9 @@ Runtime scanners avoid naive string searching by delegating confirmation to effe
 
 ### SAFE-First Short Circuit
 
-Before matching signatures, dynamic scanners pass responses to `response_classifier.py`. If a response contains standard JSON-RPC protocol error codes (such as `-32602` for invalid params) or matches defensive sandbox rejection phrases (`permission denied`, `path outside allowed directory`, `operation not permitted`), the classifier returns `Verdict.SAFE`. This stops benign rejections from being marked as vulnerabilities.
+Before matching signatures, dynamic scanners pass responses to `response_classifier.py`. If a response contains standard JSON-RPC protocol error codes (`-32600`, `-32601`, `-32602`, `-32700`) or matches defensive sandbox rejection phrases (`permission denied`, `path outside allowed directory`, `operation not permitted`), the classifier returns `Verdict.SAFE`. This stops benign rejections from being marked as vulnerabilities.
+
+When a server responds to `tools/call` with a JSON-RPC error frame, `MCPSecClient.call_tool` normalizes it into an `RPCErrorResult` carrying `code`, `message`, `data`, `isError=True`, `is_rpc_error=True`, and a single text content block formatted as `{"error": {"code": ..., "message": ..., "data": ...}}`. Code `-32603` (Internal error) is intentionally excluded from `SAFE_JSONRPC_CODES` so database errors, stack traces, and execution proofs returned inside internal-error frames still reach the classifiers and oracles, while `-32602` schema rejections continue to classify SAFE and connection drops (`-32000 "Connection closed"` or stream errors) continue to raise.
 
 ## Static Audit Pipeline
 

@@ -179,6 +179,12 @@ async def confirm_sqli(
             # Result set is empty; cannot observe a collapse on FALSE
             continue
 
+        from mcpsec.scanners.response_classifier import Verdict, classify_response
+
+        if classify_response(baseline_text) == Verdict.SAFE:
+            # Protocol/schema rejection is not a valid baseline result set
+            continue
+
         norm_base = _normalize_shape(_clean_volatile(baseline_text))
         if not norm_base or norm_base in ("[]", "{}"):
             continue

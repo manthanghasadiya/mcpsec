@@ -18,6 +18,18 @@ Target manifests are stored in `tests/corpus/targets_local/` as YAML or JSON fil
 ```yaml
 ref: target-01
 launch: "<stdio launch command for the built server>"
+seeds:
+  defaults:
+    example_param: "seed-value"
+  tools:
+    target_tool:
+      args:
+        other_param: "override"
+  setup:
+    - tool: init_tool
+      args: {}
+      capture:
+        session_id: { json: "session.id" }
 expect:
   - scanner: command-injection
     tool: target_tool
@@ -26,6 +38,8 @@ expect:
     path: params
     real: true
 ```
+
+The optional `seeds` section uses the same schema as `--seed-file` and is passed to `run_scan` before scanners execute.
 
 ## Running the Corpus Tests
 

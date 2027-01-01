@@ -53,7 +53,11 @@ else:
         # 1. Run scanner assertions
         if scan_expects:
             requested_scanners = list({e["scanner"] for e in scan_expects})
-            findings = run_scan(target=launch_cmd, scanners=requested_scanners)
+            findings = run_scan(
+                target=launch_cmd,
+                scanners=requested_scanners,
+                seeds=target.get("seeds"),
+            )
 
             for exp in scan_expects:
                 try:

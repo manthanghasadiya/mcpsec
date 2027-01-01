@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [Unreleased]
+
+### Added
+- **Seed Files and Setup Calls (#56 v1)**: Added `mcpsec/seeds.py` and `--seed-file` on `mcpsec scan` to load YAML/JSON defaults, per-tool argument overrides, and ordered setup tool calls with JSON dotted-path and regex captures. Setup failures warn and do not abort the scan.
+- **Reachability Report (#56 v1)**: Before scanning, `mcpsec scan` probes each tool once with benign arguments, skips tools marked `destructiveHint: true` unless explicitly seeded, prints a compact reachability table, and writes `reachability` into JSON and SARIF reports. Pass `--no-reachability` to disable.
+- **Corpus Seed Support**: Recall corpus manifests accept an optional `seeds:` section using the same schema.
+
+### Fixed
+- **JSON-RPC Error Frames Reach Scanners (#55)**: `MCPSecClient.call_tool` now returns JSON-RPC error frames as `RPCErrorResult` objects instead of raising and discarding the server reply. Connection closes (`-32000 "Connection closed"`), transport failures, and timeouts continue to raise.
+- **Internal Error Classification (#55)**: Removed `-32603` (Internal error) from `SAFE_JSONRPC_CODES` so database errors, stack traces, and command-output proofs returned inside error frames are evaluated by scanners and oracles. Protocol rejections such as `-32602` remain `Verdict.SAFE`.
+
 ## [2.8.0] - 2026-11-15
 
 ### Added

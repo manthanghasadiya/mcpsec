@@ -5,11 +5,14 @@ MCP client — connects to MCP servers via stdio or HTTP, enumerates tools/resou
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shlex
 import shutil
 import sys
 from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 from mcp import ClientSession, StdioServerParameters
@@ -20,6 +23,11 @@ try:
 except ImportError:  # mcp < 2.0.0
     from mcp.client.streamable_http import streamablehttp_client as streamable_http_client
 
+try:
+    from mcp.shared.exceptions import MCPError as _RPCError
+except ImportError:  # mcp < 2.0.0
+    from mcp.shared.exceptions import McpError as _RPCError
+
 from mcpsec.models import (
     PromptInfo,
     ResourceInfo,
@@ -27,6 +35,26 @@ from mcpsec.models import (
     ToolInfo,
 )
 from mcpsec.ui import console
+
+
+@dataclass
+class RPCErrorResult:
+    """A JSON-RPC error frame returned by the server, normalized to look like a CallToolResult."""
+
+    code: int
+    message: str
+    data: Any = None
+    isError: bool = True
+    content: list[Any] = field(default_factory=list)
+    is_rpc_error: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.content:
+            payload = json.dumps(
+                {"error": {"code": self.code, "message": self.message, "data": self.data}},
+                default=str,
+            )
+            self.content = [SimpleNamespace(type="text", text=payload)]
 
 
 class MCPSecClient:
@@ -135,6 +163,27 @@ class MCPSecClient:
             return result
         except asyncio.TimeoutError:
             raise TimeoutError(f"Tool '{tool_name}' did not respond within {timeout}s")
+        except _RPCError as e:
+            err = getattr(e, "error", None)
+            code = getattr(e, "code", None)
+            if code is None and err is not None:
+                code = getattr(err, "code", -32603)
+            if code is None:
+                code = -32603
+            message = getattr(e, "message", None)
+            if message is None and err is not None:
+                message = getattr(err, "message", str(e))
+            if message is None:
+                message = str(e)
+            data = getattr(e, "data", None)
+            if data is None and err is not None:
+                data = getattr(err, "data", None)
+            # When the stdio server process dies mid-call, the SDK synthesizes
+            # CONNECTION_CLOSED (-32000, "Connection closed") as an RPC error.
+            # Re-raise so callers still see a real transport failure.
+            if code == -32000 and str(message).strip().lower() == "connection closed":
+                raise
+            return RPCErrorResult(code=code, message=message, data=data)
 
     async def _enumerate(self) -> ServerProfile:
         """Enumerate all tools, resources, and prompts from the server."""
@@ -223,7 +272,9 @@ class MCPSecClient:
                 server_caps = self.session.get_server_capabilities()
                 if server_caps:
                     if hasattr(server_caps, "model_dump"):
-                        profile.capabilities = server_caps.model_dump(by_alias=True, exclude_none=True)
+                        profile.capabilities = server_caps.model_dump(
+                            by_alias=True, exclude_none=True
+                        )
                     elif hasattr(server_caps, "dict"):
                         profile.capabilities = server_caps.dict(by_alias=True, exclude_none=True)
                     elif isinstance(server_caps, dict):

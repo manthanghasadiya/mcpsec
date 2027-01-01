@@ -360,9 +360,17 @@ def _extract_response(result: Any) -> str:
 
 
 def _check_indicators(
-    response_text: str, payload: str = "", call_args: dict[str, Any] | None = None
+    response_text: str,
+    payload: str = "",
+    call_args: dict[str, Any] | None = None,
+    raw_result: Any = None,
 ) -> tuple[str, str]:
     """Check response against SSRF success indicators with reflection guard."""
+    from mcpsec.scanners.response_classifier import Verdict, classify_response
+
+    if classify_response(response_text, raw_result) == Verdict.SAFE:
+        return "", ""
+
     clean_response = response_text
     if payload:
         clean_response = clean_response.replace(payload, "")
@@ -528,7 +536,9 @@ class SSRFScanner(BaseScanner):
                             result = await client.call_tool(tool.name, call_args)
                             response_text = _extract_response(result)
 
-                            evidence, confidence = _check_indicators(response_text, payload, call_args)
+                            evidence, confidence = _check_indicators(
+                                response_text, payload, call_args, raw_result=result
+                            )
 
                             if evidence:
                                 findings.append(

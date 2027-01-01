@@ -34,7 +34,6 @@ SAFE_JSONRPC_CODES = {
     -32600,  # Invalid Request
     -32601,  # Method not found
     -32602,  # Invalid params (schema validation blocked it)
-    -32603,  # Internal error (server-side error handling)
     -32700,  # Parse error
 }
 
