@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -279,10 +280,12 @@ async def test_no_stdio_relay_direct_mode():
 
 def test_cli_exposes_no_stdio_relay_flag():
     runner = CliRunner()
+    ansi_re = re.compile(r"\x1b\[[0-9;]*m")
     for cmd in ("scan", "fuzz", "exploit", "sql", "chains", "evolve", "chained"):
         res = runner.invoke(app, [cmd, "--help"])
         assert res.exit_code == 0
-        assert "--no-stdio-relay" in res.output
+        clean = ansi_re.sub("", res.output)
+        assert "--no-stdio-relay" in clean
 
 
 def test_fuzzer_detects_real_crash_through_relay(tmp_path: Path):
